@@ -1,0 +1,242 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>rendering</title>
+<link href="https://fonts.googleapis.com/css2?family=Fragment+Mono&family=IBM+Plex+Sans+Thai:wght@400;600&family=Abril+Fatface&display=block" rel="stylesheet" />
+<style>body{margin:0;background:#999;font:11px monospace;display:grid;grid-template-columns:repeat(6,1fr);gap:6px;align-items:start}figure{margin:0}img{width:100%;display:block;image-rendering:auto}pre{grid-column:1/-1;color:#900}</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from "three";
+import { TTFLoader } from "three/addons/loaders/TTFLoader.js";
+import { Font } from "three/addons/loaders/FontLoader.js";
+import { TextGeometry } from "three/addons/geometries/TextGeometry.js";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+
+const W = 2000, H = 1400; // subject stays inside the middle 1200px: the list view crops to that, an open project shows it all
+const only = new URLSearchParams(location.search).get("only")?.split(",");
+const R = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+R.shadowMap.enabled = true; R.shadowMap.type = THREE.VSMShadowMap;
+R.toneMapping = THREE.ACESFilmicToneMapping;
+
+// ---------- 2D helpers ----------
+const canvas = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return [c, c.getContext("2d", { willReadFrequently: true })]; };
+const img = (src) => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => no(new Error(src)); i.src = src; });
+let seed = 11; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+function grain(ctx, amt) {
+  const { width: w, height: h } = ctx.canvas, d = ctx.getImageData(0, 0, w, h);
+  for (let i = 0; i < d.data.length; i += 4) { const n = (rnd() + rnd() - 1) * amt; d.data[i] += n; d.data[i + 1] += n; d.data[i + 2] += n; }
+  ctx.putImageData(d, 0, 0);
+}
+async function save(c, name, type = "image/webp", q = 0.6) {
+  const b = await new Promise((r) => c.toBlob(r, type, q)), file = name + (type.endsWith("png") ? ".png" : ".webp");
+  const f = document.createElement("figure"); f.innerHTML = `<img src="${URL.createObjectURL(b)}">${file} ${(b.size / 1024) | 0}KB`; document.body.append(f);
+  await fetch("/" + file, { method: "POST", body: b });
+}
+// 1-bit version (Atkinson): dark pixels opaque, light pixels clear, so CSS can colour the ground
+async function bit(src, name, w = 220, gamma = 1, alphaGround = false) {
+  const h = Math.round((w * src.height) / src.width), [c, x] = canvas(w, h);
+  x.imageSmoothingQuality = "high"; x.fillStyle = "#fff"; x.fillRect(0, 0, w, h); x.drawImage(src, 0, 0, w, h);
+  const d = x.getImageData(0, 0, w, h), g = new Float32Array(w * h); let lo = 255, hi = 0;
+  for (let i = 0; i < g.length; i++) { g[i] = d.data[i * 4] * 0.3 + d.data[i * 4 + 1] * 0.59 + d.data[i * 4 + 2] * 0.11; lo = Math.min(lo, g[i]); hi = Math.max(hi, g[i]); }
+  for (let i = 0; i < g.length; i++) g[i] = Math.pow((g[i] - lo) / (hi - lo || 1), gamma) * 255;
+  for (let y = 0; y < h; y++) for (let i = 0; i < w; i++) {
+    const k = y * w + i, v = g[k] < 128 ? 0 : 255, e = (g[k] - v) / 8;
+    for (const [a, b] of [[1, 0], [2, 0], [-1, 1], [0, 1], [1, 1], [0, 2]]) if (i + a >= 0 && i + a < w && y + b < h) g[(y + b) * w + i + a] += e;
+    d.data.set([12, 12, 14, v ? 0 : 255], k * 4);
+  }
+  x.putImageData(d, 0, 0); await save(c, name + "_bit", "image/png");
+}
+
+// ---------- 3D helpers ----------
+function envFrom(stops, panels) {
+  const s = new THREE.Scene(), [c, x] = canvas(16, 256), g = x.createLinearGradient(0, 0, 0, 256);
+  stops.forEach(([o, k]) => g.addColorStop(o, k)); x.fillStyle = g; x.fillRect(0, 0, 16, 256);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  s.add(new THREE.Mesh(new THREE.SphereGeometry(30, 32, 32), new THREE.MeshBasicMaterial({ map: t, side: THREE.BackSide })));
+  for (const [col, i, w, h, px, py, pz] of panels) {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(col).multiplyScalar(i), side: THREE.DoubleSide }));
+    m.position.set(px, py, pz); m.lookAt(0, 0, 0); s.add(m);
+  }
+  return new THREE.PMREMGenerator(R).fromScene(s, 0.01).texture;
+}
+const ttf = (path) => new TTFLoader().loadAsync("https://raw.githubusercontent.com/google/fonts/main/ofl/" + path).then((j) => new Font(j));
+function letter(font, ch, mat, o = {}) {
+  const g = new TextGeometry(ch, { font, size: 2, depth: 0.12, curveSegments: 28, bevelEnabled: true, bevelThickness: 0.16, bevelSize: 0.045, bevelSegments: 14, ...o });
+  g.center(); return new THREE.Mesh(g, mat);
+}
+function draw(scene, cam, w, h) { R.setPixelRatio(1); R.setSize(w, h); R.render(scene, cam); return R.domElement; }
+function sun(scene, col, i, x, y, z, r = 5) {
+  const l = new THREE.DirectionalLight(col, i); l.position.set(x, y, z); l.castShadow = true;
+  l.shadow.mapSize.set(4096, 4096); l.shadow.radius = r; l.shadow.blurSamples = 25; l.shadow.bias = -0.0004;
+  Object.assign(l.shadow.camera, { left: -11, right: 11, top: 11, bottom: -11, far: 50 }); scene.add(l); return l;
+}
+
+// Bend normals outwards so flat letter faces sweep across the whole environment, like poured metal
+function dome(m, k) {
+  m.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\nvarying vec3 vD;").replace("#include <begin_vertex>", "#include <begin_vertex>\nvD = mat3(modelViewMatrix) * vec3(position.x + sin(position.y * 3.) * .25, position.y * .9 + cos(position.x * 4.) * .2, 0.);");
+    sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nvarying vec3 vD;").replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>\nnormal = normalize(normal + vD * float(${k})); nonPerturbedNormal = normal;`);
+  };
+  return m;
+}
+
+const jobs = {
+  // Thaifolio: chrome Thai syllable, each floating mark on its own layer
+  async thaifolio() {
+    const font = await ttf("charm/Charm-Bold.ttf");
+    const [c, x] = canvas(W, H);
+    x.fillStyle = "#1d0610"; x.fillRect(0, 0, W, H);
+    for (const [px, py, r, col] of [[1420, 180, 980, "rgba(150,28,58,.95)"], [420, 1250, 1000, "rgba(96,14,40,.95)"], [1020, 680, 560, "rgba(190,60,70,.35)"], [380, 260, 560, "rgba(20,4,14,.9)"]]) {
+      const g = x.createRadialGradient(px, py, 0, px, py, r); g.addColorStop(0, col); g.addColorStop(1, "rgba(0,0,0,0)"); x.fillStyle = g; x.fillRect(0, 0, W, H);
+    }
+    grain(x, 24); await save(c, "thaifolio"); 
+    const env = envFrom([[0, "#ffffff"], [0.28, "#ffd3cd"], [0.44, "#d0566f"], [0.52, "#2a0711"], [0.6, "#5e1129"], [0.78, "#e9a0a4"], [1, "#fff1ec"]],
+      [["#fff", 7, 3, 12, -9, 5, 7], ["#ffd9d0", 5, 1.2, 14, 8, 2, 8], ["#fff", 6, 12, 1.4, 0, 11, 5], ["#ff5f86", 3, 8, 1, 2, -9, 8]]);
+    const mat = dome(new THREE.MeshPhysicalMaterial({ color: "#fff4f0", metalness: 1, roughness: 0.06, clearcoat: 1 }), 0.62);
+    const cam = new THREE.PerspectiveCamera(26, W / H, 0.1, 50); cam.position.set(0, 0, 10.6);
+    for (const [name, ch, px, py, s, rz, ry] of [["a", "ท", -0.08, -0.92, 1.5, 0.03, -0.3], ["b", "ี", 0.12, 0.84, 0.86, 0.02, -0.25], ["c", "่", 0.62, 1.68, 0.72, 0.12, -0.3]]) {
+      const sc = new THREE.Scene(); sc.environment = env;
+      const m = letter(font, ch, mat); m.position.set(px, py, 0); m.scale.setScalar(s); m.rotation.set(0.1, ry, rz); sc.add(m);
+      const [l, lx] = canvas(W, H); lx.drawImage(draw(sc, cam, W, H), 0, 0); await save(l, "thaifolio_" + name);
+    }
+  },
+
+  // The name, อากิโกะ, set as a / ki / ko on three lines. One layer per glyph so the vowels can drift.
+  // Prints each glyph's centre in %, used as transform-origin in styles.css.
+  async name() {
+    const w = 1400, h = 1600, font = await ttf("charm/Charm-Bold.ttf");
+    const strip = [["#fff", 8, 2.4, 12, -9, 5, 7], ["#fff", 6, 12, 1.2, 0, 11, 5], ["#f4ffd0", 5, 1, 14, 8, 2, 8]];
+    const dark = envFrom([[0, "#5d7a12"], [0.3, "#131804"], [0.55, "#020300"], [0.75, "#3f5608"], [1, "#c8ff2e"]], strip);
+    const pale = envFrom([[0, "#ffffff"], [0.3, "#eef7d0"], [0.47, "#8fae3a"], [0.53, "#1c2406"], [0.62, "#6f8f1c"], [0.8, "#dfff86"], [1, "#ffffff"]], strip);
+    const mat = dome(new THREE.MeshPhysicalMaterial({ color: "#ffffff", metalness: 1, roughness: 0.05, clearcoat: 1 }), 0.55);
+    const V = 6.9, cam = new THREE.PerspectiveCamera(20, w / h, 0.1, 80); cam.position.z = V / 2 / Math.tan(Math.PI / 18);
+    const adv = (ch) => (font.data.glyphs[ch].ha * 2) / font.data.resolution;
+    let n = 0; const out = [];
+    for (const [set, x0, y0] of [["อา", -2.6, 1.42], ["กิ", 1.1, -0.72], ["โกะ", -1.95, -2.98]]) {
+      let cx = x0, last = null;
+      for (const ch of set) {
+        const g = new TextGeometry(ch, { font, size: 2, depth: 0.12, curveSegments: 28, bevelEnabled: true, bevelThickness: 0.16, bevelSize: 0.045, bevelSegments: 14 });
+        g.computeBoundingBox(); const b = g.boundingBox, hard = "อก".includes(ch), up = ch === "ิ";
+        const px = up ? last.x + 0.05 : cx + (b.min.x + b.max.x) / 2, py = up ? last.top + 0.12 + (b.max.y - b.min.y) / 2 : y0 + (b.min.y + b.max.y) / 2;
+        if (!up) { last = { x: px, top: y0 + b.max.y }; cx += adv(ch) + 0.12; }
+        g.center(); const o = new THREE.Mesh(g, mat), sc = new THREE.Scene(); sc.environment = hard ? dark : pale; o.position.set(px, py, 0); o.rotation.set(0.06, -0.18, 0); sc.add(o);
+        const [l, lx] = canvas(w, h); lx.drawImage(draw(sc, cam, w, h), 0, 0); await save(l, "name_" + n++, "image/webp", 0.8);
+        out.push(`${ch} ${(50 + (px / (V * w / h)) * 100).toFixed(0)}% ${(50 - (py / V) * 100).toFixed(0)}%`);
+      }
+    }
+    document.body.append(out.join(" | "));
+  },
+
+  // 88brandname: gilt numerals on midnight blue
+  async brand() {
+    const font = await ttf("abrilfatface/AbrilFatface-Regular.ttf");
+    const [c, x] = canvas(W, H), g = x.createRadialGradient(1200, 380, 0, 1000, 700, 1300);
+    g.addColorStop(0, "#2445a8"); g.addColorStop(0.5, "#101f5c"); g.addColorStop(1, "#050a22"); x.fillStyle = g; x.fillRect(0, 0, W, H);
+    const env = envFrom([[0, "#fff3d6"], [0.35, "#c98f3a"], [0.52, "#2a1604"], [0.7, "#0b1238"], [1, "#2b48a8"]], [["#fff", 7, 3, 12, -9, 4, 7], ["#ffe9bd", 6, 1, 14, 7, 2, 8], ["#fff", 5, 12, 1.2, 0, 10, 6]]);
+    const mat = dome(new THREE.MeshPhysicalMaterial({ color: "#ffd58a", metalness: 1, roughness: 0.09, clearcoat: 1 }), 0.5), sc = new THREE.Scene(); sc.environment = env;
+    [-0.92, 0.92].forEach((px, i) => { const m = letter(font, "8", mat, { bevelThickness: 0.2, bevelSize: 0.05 }); m.scale.setScalar(1.5); m.position.set(px * 1.15, i ? -0.12 : 0.12, i ? 0.5 : 0); m.rotation.set(0.12, i ? -0.5 : -0.2, i ? -0.1 : 0.08); sc.add(m); });
+    const cam = new THREE.PerspectiveCamera(26, W / H, 0.1, 50); cam.position.set(0, 0, 12.6);
+    x.shadowColor = "rgba(0,0,10,.7)"; x.shadowBlur = 90; x.shadowOffsetY = 60; x.drawImage(draw(sc, cam, W, H), 0, 0); x.shadowColor = "transparent";
+    grain(x, 24); await save(c, "brand");
+  },
+
+  // heha.live: three phones running the real join screen
+  async heha() {
+    const t = new THREE.Texture(await img("/assets/shots/heha_m.webp")); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 16; t.needsUpdate = true;
+    const t2 = t.clone(); t2.repeat.set(0.82, 1); t2.offset.set(0.09, 0); t2.needsUpdate = true;
+    const sc = new THREE.Scene(); sc.background = new THREE.Color("#ff2f63"); sc.environment = envFrom([[0, "#fff"], [0.5, "#ff9db5"], [1, "#661028"]], [["#fff", 5, 4, 10, -8, 6, 6]]); sc.environmentIntensity = 0.55;
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshStandardMaterial({ color: "#ff2a5e", roughness: 0.9 })); floor.receiveShadow = true; sc.add(floor);
+    sun(sc, "#fff4ea", 3.1, -5, 5, 8, 7);
+    const phone = (x, y, r, z = 0.2) => {
+      const g = new THREE.Group(), b = new THREE.Mesh(new RoundedBoxGeometry(2.1, 4.35, 0.26, 10, 0.12), new THREE.MeshPhysicalMaterial({ color: "#15131c", metalness: 0.7, roughness: 0.25, clearcoat: 1 }));
+      const s = new THREE.Shape(), w = 0.98, h = 2.1, q = 0.2;
+      s.moveTo(-w + q, -h); s.lineTo(w - q, -h); s.quadraticCurveTo(w, -h, w, -h + q); s.lineTo(w, h - q); s.quadraticCurveTo(w, h, w - q, h); s.lineTo(-w + q, h); s.quadraticCurveTo(-w, h, -w, h - q); s.lineTo(-w, -h + q); s.quadraticCurveTo(-w, -h, -w + q, -h);
+      const sg = new THREE.ShapeGeometry(s, 12), p = sg.attributes.position, uv = sg.attributes.uv; for (let i = 0; i < p.count; i++) uv.setXY(i, (p.getX(i) + w) / (2 * w), (p.getY(i) + h) / (2 * h));
+      const scr = new THREE.Mesh(sg, new THREE.MeshBasicMaterial({ map: t2, toneMapped: false })); scr.position.z = 0.135;
+      b.castShadow = b.receiveShadow = true; g.add(b, scr); g.position.set(x, y, z); g.rotation.z = r; sc.add(g);
+    };
+    for (let i = -4; i <= 4; i++) for (let j = -2; j <= 2; j++) phone(0.55 + i * 2.6 + j * 1.3, -0.35 - i * 1.45 + j * 4.65, 0.3, i || j ? 0.2 : 0.55);
+    const cam = new THREE.PerspectiveCamera(28, W / H, 0.1, 60); cam.position.set(0.4, -4.6, 13.2); cam.lookAt(0.3, -0.35, 0);
+    const [c, x] = canvas(W, H); x.drawImage(draw(sc, cam, W, H), 0, 0); grain(x, 16); await save(c, "heha");
+  },
+
+  // VerifySlip: a curling thermal slip (sample data)
+  async slip() {
+    await Promise.all(["600 60px 'IBM Plex Sans Thai'", "400 40px 'IBM Plex Sans Thai'", "40px 'Fragment Mono'"].map((f) => document.fonts.load(f, "โอนเงิน A1")));
+    const [p, x] = canvas(800, 1900); x.fillStyle = "#fbfaf4"; x.fillRect(0, 0, 800, 1900); x.fillStyle = "#1b1b1f"; x.textBaseline = "top";
+    const T = (s, y, f, a = "left", px = 70) => { x.font = f; x.textAlign = a; x.fillText(s, px, y); }, th = "400 38px 'IBM Plex Sans Thai'", mono = "34px 'Fragment Mono'";
+    T("โอนเงินสำเร็จ", 90, "600 78px 'IBM Plex Sans Thai'"); T("SAMPLE SLIP / ตัวอย่าง", 215, th);
+    const rule = (y) => { x.setLineDash([12, 10]); x.lineWidth = 3; x.strokeStyle = "#1b1b1f"; x.beginPath(); x.moveTo(70, y); x.lineTo(730, y); x.stroke(); };
+    rule(300); [["จาก", "น.ส. ตัวอย่าง"], ["", "xxx-x-x1234-x"], ["ไปยัง", "ร้านตัวอย่าง"], ["", "xxx-x-x5678-x"]].forEach(([a, b], i) => { T(a, 340 + i * 66, th); T(b, 340 + i * 66, i % 2 ? mono : th, "right", 730); });
+    rule(630); T("1,250.00", 670, "120px 'Fragment Mono'", "right", 730); T("บาท", 810, th, "right", 730); rule(890);
+    const N = 25, q = 22, ox = 125, oy = 950; for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const f = (i < 8 && j < 8) || (i > 16 && j < 8) || (i < 8 && j > 16); if (!f && rnd() < 0.49) x.fillRect(ox + i * q, oy + j * q, q, q); }
+    for (const [i, j] of [[0, 0], [18, 0], [0, 18]]) { x.fillRect(ox + i * q, oy + j * q, 7 * q, 7 * q); x.fillStyle = "#fbfaf4"; x.fillRect(ox + (i + 1) * q, oy + (j + 1) * q, 5 * q, 5 * q); x.fillStyle = "#1b1b1f"; x.fillRect(ox + (i + 2) * q, oy + (j + 2) * q, 3 * q, 3 * q); }
+    rule(1560); T("QR ........ OK", 1600, mono); T("OCR th+en . OK", 1655, mono); T("WEBHOOK ... SENT", 1710, mono);
+    const tex = new THREE.CanvasTexture(p); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 16;
+    const g = new THREE.PlaneGeometry(2.7, 6.4, 40, 160), a = g.attributes.position;
+    for (let i = 0; i < a.count; i++) { const u = a.getX(i) / 1.35, y = a.getY(i); a.setZ(i, 0.12 + Math.pow(Math.max(0, y - 1.3), 2) * 0.32 + Math.pow(Math.max(0, -y - 1.9), 2) * 0.5 + Math.sin(y * 1.7) * 0.07 + u * u * 0.05 + u * y * 0.025); }
+    g.computeVertexNormals();
+    const sc = new THREE.Scene(); sc.background = new THREE.Color("#0a4a34");
+    const paper = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85, side: THREE.DoubleSide })); paper.castShadow = paper.receiveShadow = true; paper.rotation.z = -0.2; sc.add(paper);
+    const fl = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshStandardMaterial({ color: "#0c6a49", roughness: 0.95 })); fl.receiveShadow = true; sc.add(fl);
+    sun(sc, "#fff1d8", 3.6, 6, 3.5, 4.2, 6); sc.add(new THREE.HemisphereLight("#dff5ea", "#07301f", 0.75));
+    const cam = new THREE.PerspectiveCamera(28, W / H, 0.1, 60); cam.position.set(0, -2.4, 12.2); cam.lookAt(0, 0, 0);
+    const [c, k] = canvas(W, H); k.drawImage(draw(sc, cam, W, H), 0, 0); grain(k, 18); await save(c, "slip");
+  },
+
+  // TireFlow: rubber macro
+  async tire() {
+    const sc = new THREE.Scene(); sc.background = new THREE.Color("#c9c7bf");
+    sc.environment = envFrom([[0, "#fff"], [0.45, "#8d8b86"], [0.55, "#2b2a2a"], [1, "#777"]], [["#fff", 9, 2, 14, -9, 3, 5], ["#fff", 7, 12, 1.5, 0, 11, 3]]); sc.environmentIntensity = 0.6;
+    const rub = new THREE.MeshPhysicalMaterial({ color: "#131314", roughness: 0.48, clearcoat: 0.25, clearcoatRoughness: 0.5 }), met = new THREE.MeshStandardMaterial({ color: "#e9e6df", metalness: 1, roughness: 0.18 }), red = new THREE.MeshPhysicalMaterial({ color: "#ff3a1d", roughness: 0.3, clearcoat: 1 });
+    const g = new THREE.Group(), prof = [[1.35, -0.62], [1.5, -0.78], [2.0, -0.86], [2.45, -0.8], [2.62, -0.62], [2.66, 0], [2.62, 0.62], [2.45, 0.8], [2.0, 0.86], [1.5, 0.78], [1.35, 0.62]].map((v) => new THREE.Vector2(...v));
+    g.add(new THREE.Mesh(new THREE.LatheGeometry(new THREE.SplineCurve(prof).getPoints(80), 200), rub));
+    for (let i = 0; i < 64; i++) { const t = (i / 64) * Math.PI * 2; for (const [y, tw, w] of [[-0.6, 0.35, 0.36], [-0.2, -0.3, 0.32], [0.2, 0.3, 0.32], [0.6, -0.35, 0.36]]) { const o = t + (y > 0 ? 0.045 : 0), b = new THREE.Mesh(new RoundedBoxGeometry(0.17, 0.18, w, 3, 0.03), rub); b.position.set(Math.cos(o) * 2.69, y, Math.sin(o) * 2.69); b.rotation.set(0, -o + Math.PI / 2, 0); b.rotateX(Math.PI / 2); b.rotateZ(tw); b.castShadow = true; g.add(b); } }
+    for (const r of [1.62, 1.72, 2.2]) for (const s of [1, -1]) { const m = new THREE.Mesh(new THREE.TorusGeometry(r, 0.022, 10, 200), rub); m.rotation.x = Math.PI / 2; m.position.y = s * 0.84; g.add(m); }
+    const rim = new THREE.Mesh(new THREE.LatheGeometry([[1.42, 0.7], [1.36, 0.6], [1.25, 0.3], [1.2, -0.6]].map((v) => new THREE.Vector2(...v)), 160), met.clone()); rim.material.side = THREE.DoubleSide; g.add(rim);
+    for (let i = 0; i < 10; i++) { const a = (i / 10) * Math.PI * 2, m = new THREE.Mesh(new RoundedBoxGeometry(1.15, 0.14, 0.2, 5, 0.05), met); m.position.set(Math.cos(a) * 0.75, 0.32, Math.sin(a) * 0.75); m.rotation.y = -a; m.castShadow = true; g.add(m); }
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.4, 0.34, 80), red); hub.position.y = 0.42; g.add(hub);
+    const lab = new THREE.Mesh(new THREE.TorusGeometry(1.95, 0.05, 10, 60, 0.55), red); lab.rotation.x = Math.PI / 2; lab.rotation.z = 0.7; lab.position.y = 0.85; g.add(lab);
+    g.traverse((m) => m.isMesh && (m.receiveShadow = true)); g.children[0].castShadow = true; g.rotation.set(1.02, 0.15, -0.38); g.position.set(0.55, -0.6, 0); sc.add(g);
+    const wall = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshStandardMaterial({ color: "#d5d2c8", roughness: 1 })); wall.position.z = -2.2; wall.receiveShadow = true; sc.add(wall);
+    sun(sc, "#fff", 3.4, -5, 6, 6, 8);
+    const cam = new THREE.PerspectiveCamera(30, W / H, 0.1, 60); cam.position.set(0.3, -0.3, 11.2);
+    const [c, x] = canvas(W, H); x.drawImage(draw(sc, cam, W, H), 0, 0); grain(x, 20); await save(c, "tire");
+  },
+
+  // Solar Calc: sun over a panel
+  async solar() {
+    const [c, x] = canvas(W, H); x.setTransform(1.4, 0, 0, 1.4, 300, 0); const g = x.createLinearGradient(0, 0, 0, 1000); // drawn on a 1000-unit square, centred
+    g.addColorStop(0, "#ffb327"); g.addColorStop(0.55, "#ff6a1a"); g.addColorStop(1, "#d8330f"); x.fillStyle = g; x.fillRect(-300, 0, 1600, 1000);
+    const s = x.createRadialGradient(500, 420, 0, 500, 420, 430); s.addColorStop(0, "#fffbe0"); s.addColorStop(0.45, "#ffe15a"); s.addColorStop(0.72, "#ffb01f"); s.addColorStop(1, "rgba(255,120,20,0)"); x.fillStyle = s; x.fillRect(-300, 0, 1600, 1000);
+    // panel in perspective
+    const y0 = 640, P = (u, v) => { const k = Math.pow(v, 1.5), y = y0 + k * 400, w = 330 + k * 560; return [500 + (u - 0.5) * 2 * w, y]; };
+    for (let i = -8; i < 16; i++) for (let j = 0; j < 6; j++) {
+      const a = 0.05, q = [[i + a, j + a], [i + 1 - a, j + a], [i + 1 - a, j + 1 - a], [i + a, j + 1 - a]].map(([u, v]) => P(u / 8, v / 6));
+      const pg = x.createLinearGradient(0, q[0][1], 0, q[2][1]), hot = Math.max(0, 1 - Math.hypot(i - 3.5, j * 1.1) / 4.2);
+      pg.addColorStop(0, `rgb(${30 + hot * 225},${24 + hot * 150},${70 - hot * 20})`); pg.addColorStop(1, `rgb(${16 + hot * 120},${14 + hot * 60},${54 - hot * 10})`);
+      x.fillStyle = pg; x.beginPath(); q.forEach((p, n) => (n ? x.lineTo(...p) : x.moveTo(...p))); x.fill();
+      x.strokeStyle = "rgba(255,190,90,.35)"; x.lineWidth = 1.2; for (const t of [0.33, 0.66]) { x.beginPath(); x.moveTo(q[0][0] + (q[1][0] - q[0][0]) * t, q[0][1]); x.lineTo(q[3][0] + (q[2][0] - q[3][0]) * t, q[3][1]); x.stroke(); }
+    }
+    grain(x, 30); await save(c, "solar");
+  },
+
+  // SUT English: overprinted halftone letters
+  async sut() {
+    await document.fonts.load("400px 'Abril Fatface'"); const [c, x] = canvas(W, H); x.fillStyle = "#f3eee0"; x.fillRect(0, 0, W, H); x.globalCompositeOperation = "multiply";
+    const plate = (ch, size, px, py, col, ang, rot, step) => {
+      const [m, k] = canvas(W, H); k.translate(px, py); k.rotate(rot); k.font = `${size}px 'Abril Fatface'`; k.textAlign = "center"; k.textBaseline = "middle"; k.fillText(ch, 0, 0); const d = k.getImageData(0, 0, W, H).data;
+      x.fillStyle = col; const co = Math.cos(ang), si = Math.sin(ang);
+      for (let i = -2500; i < 2500; i += step) for (let j = -2500; j < 2500; j += step) { const X = i * co - j * si, Y = i * si + j * co; if (X < 0 || Y < 0 || X >= W || Y >= H) continue; if (d[((Y | 0) * W + (X | 0)) * 4 + 3] > 128) { const r = step * (0.36 + 0.42 * (Y / H)); x.beginPath(); x.arc(X, Y, r, 0, 7); x.fill(); } }
+    };
+    plate("a", 1400, 830, 370, "#ff5a1f", 0.26, -0.12, 15); plate("b", 1010, 1230, 740, "#2b4bff", 1.05, 0.1, 15); plate("c", 1290, 800, 1010, "#ffc400", 0, 0.08, 15);
+    x.globalCompositeOperation = "source-over"; grain(x, 20); await save(c, "sut");
+  },
+
+  // Big-pixel icons for the company work
+  async bits() {
+    for (const n of ["puzzle", "chart", "browser", "server", "robot", "cloud"]) await bit(await img(`/tools/icons/${n}.webp`), n, 110, 2.6);
+  },
+};
+for (const [n, f] of Object.entries(jobs)) if (!only || only.includes(n)) { try { await f(); } catch (e) { const p = document.createElement("pre"); p.textContent = n + ": " + (e.stack || e); document.body.append(p); } }
+document.title = "done";
+</script>
